@@ -1,0 +1,35 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ipv6-renumber-drill:1.0.0
+    container_name: ipv6-renumber-drill
+    # 仅绑定本机回环；演练 API 无鉴权，不应对局域网暴露
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2); sys.exit(0 if json.load(r)['status']=='ok' else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: "no"
+
+  # 可选：docker compose --profile demo run --rm demo
+  # 对 api 服务跑一遍三个关键场景并做断言。
+  demo:
+    profiles: ["demo"]
+    image: ipv6-renumber-drill:1.0.0
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      BASE_URL: http://api:8000
+    # 镜像没有 ENTRYPOINT，用 command 直接覆盖镜像的 uvicorn CMD，
+    # 避免旧 CMD 参数被追加给 demo.py。
+    command: ["python", "examples/demo.py"]

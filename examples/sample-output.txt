@@ -1,0 +1,176 @@
+API 已就绪：http://127.0.0.1:8000
+
+==============================================================================
+场景 0：预置局域网、原前缀与基线 RA
+==============================================================================
+
+--- 预置信息 ---
+{
+  "lan": "园区接入网段（本地演练）",
+  "original_prefix": "2001:db8:10:1::/64",
+  "original_uplink": "uplink-alpha",
+  "virtual_clock": "2026-01-01T00:00:00+00:00",
+  "baseline_deadline": 86400,
+  "routes": [
+    {
+      "prefix": "2001:db8:10:1::/64",
+      "uplink": "uplink-alpha",
+      "role": "original",
+      "route_state": "active",
+      "generation": 1,
+      "order_id": null,
+      "promised_valid_until": 86400,
+      "remaining_seconds": 86400
+    }
+  ]
+}
+  [PASS] 终端旧址走原上联 uplink-alpha
+
+==============================================================================
+场景 1：新路由安装可暂停 / 报错；失败后沿用原配置
+==============================================================================
+  [PASS] 提交新 /64 工单返回 201
+  [PASS] pause 后状态为 paused
+  [PASS] 暂停状态下 complete 被 409 拒绝
+  [PASS] 暂停期间新址查询为 install_paused 且无上联
+  [PASS] resume 后回到 installing
+  [PASS] fail 后工单状态 failed
+
+--- 失败后实际发出的 RA（应仍只有原前缀、完整有效期） ---
+{
+  "id": "ra-0002",
+  "sent_at": 0,
+  "queued_at": null,
+  "queue_wait_seconds": null,
+  "generation": 1,
+  "preferred_prefix": "2001:db8:10:1::/64",
+  "prefixes": [
+    {
+      "prefix": "2001:db8:10:1::/64",
+      "recommended": true,
+      "capped": false,
+      "valid_lifetime_seconds": 86400,
+      "preferred_lifetime_seconds": 14400,
+      "valid_until": 86400
+    }
+  ]
+}
+  [PASS] 失败后 RA 仍是第 1 代
+  [PASS] RA 只含原前缀
+  [PASS] 原前缀照常通告完整 86400s
+
+--- 源地址查询 ---
+{
+  "old": {
+    "source": "2001:db8:10:1::23",
+    "queried_at": 0,
+    "queried_at_iso": "2026-01-01T00:00:00+00:00",
+    "matched_prefix": "2001:db8:10:1::/64",
+    "uplink": "uplink-alpha",
+    "route_state": "active",
+    "generation": 1,
+    "promised_valid_until": 86400,
+    "remaining_seconds": 86400,
+    "disposition": "forward",
+    "reason": "路由已安装，按匹配前缀的上联转发。"
+  },
+  "new_candidate": {
+    "source": "2001:db8:20:2::1234",
+    "queried_at": 0,
+    "queried_at_iso": "2026-01-01T00:00:00+00:00",
+    "matched_prefix": "2001:db8:20:2::/64",
+    "uplink": null,
+    "route_state": "install_failed",
+    "generation": 2,
+    "disposition": "install_failed",
+    "reason": "新路由安装失败，候选前缀没有可用路由；现网沿用原配置。"
+  }
+}
+  [PASS] 旧址仍走 alpha
+  [PASS] 新址为 install_failed 且无上联
+
+==============================================================================
+场景 2：跨换代发送 —— 换代前排队，换代后才实际发送
+==============================================================================
+已在 t=60s 排队 q-1
+  [PASS] 换代后队列里仍是 t=60 排入的同一条
+
+--- 跨换代实际发出的 RA ---
+{
+  "id": "ra-0002",
+  "sent_at": 200,
+  "queued_at": 60,
+  "queue_wait_seconds": 140,
+  "generation": 2,
+  "preferred_prefix": "2001:db8:20:2::/64",
+  "prefixes": [
+    {
+      "prefix": "2001:db8:20:2::/64",
+      "recommended": true,
+      "capped": false,
+      "valid_lifetime_seconds": 7200,
+      "preferred_lifetime_seconds": 7200,
+      "valid_until": 7400
+    },
+    {
+      "prefix": "2001:db8:10:1::/64",
+      "recommended": false,
+      "capped": true,
+      "valid_lifetime_seconds": 86200,
+      "preferred_lifetime_seconds": 0,
+      "valid_until": 86400
+    }
+  ]
+}
+  [PASS] 实际发送时采用换代后的新首选前缀
+  [PASS] RA 属于第 2 代
+  [PASS] 记录了排队->发送等待 140s
+  [PASS] 同时附带旧前缀
+  [PASS] 旧前缀 preferred-lifetime=0（不推荐）
+  [PASS] 旧前缀最多通告剩余有效期 86400-200=86200s
+  [PASS] 旧前缀 valid_until 仍等于基线承诺的 86400（不被截断通告延长）
+
+==============================================================================
+场景 3：旧路由到承诺最晚时刻撤回
+==============================================================================
+  [PASS] 换代刚完成：旧地址 retained 走 alpha，剩余 86390s
+  [PASS] 到期前 60s 的 RA 中旧前缀寿命被截为 60s
+  [PASS] 时钟到达 86400s 时撤回旧前缀路由
+
+--- 到期后的源地址查询 ---
+{
+  "old_source": {
+    "source": "2001:db8:10:1::23",
+    "queried_at": 86400,
+    "queried_at_iso": "2026-01-02T00:00:00+00:00",
+    "matched_prefix": "2001:db8:10:1::/64",
+    "uplink": null,
+    "route_state": "withdrawn",
+    "generation": 1,
+    "promised_valid_until": 86400,
+    "remaining_seconds": 0,
+    "disposition": "withdrawn",
+    "reason": "RA 承诺有效期已结束，旧前缀路由已撤回，该源地址在演练中已无出站上联。"
+  },
+  "new_source": {
+    "source": "2001:db8:20:2::1234",
+    "queried_at": 86400,
+    "queried_at_iso": "2026-01-02T00:00:00+00:00",
+    "matched_prefix": "2001:db8:20:2::/64",
+    "uplink": "uplink-beta",
+    "route_state": "active",
+    "generation": 2,
+    "promised_valid_until": 93540,
+    "remaining_seconds": 7140,
+    "disposition": "forward",
+    "reason": "路由已安装，按匹配前缀的上联转发。"
+  }
+}
+  [PASS] 旧源地址 disposition=withdrawn 且 uplink=null
+  [PASS] 新源地址仍经 uplink-beta 转发
+  [PASS] 撤路后 RA 不再包含旧前缀
+  [PASS] 事件流中恰有一条 route_withdrawn
+
+##############################################################################
+演示完成：27 项断言通过，0 项失败
+##############################################################################
