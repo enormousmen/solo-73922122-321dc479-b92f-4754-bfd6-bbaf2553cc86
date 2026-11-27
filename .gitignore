@@ -5,3 +5,5 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 .DS_Store
+# 本地运行时的检查点目录（容器内由命名卷持久化，不入库）
+data/

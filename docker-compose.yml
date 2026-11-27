@@ -3,11 +3,18 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ipv6-renumber-drill:1.0.0
+    image: ipv6-renumber-drill:1.1.0
     container_name: ipv6-renumber-drill
     # 仅绑定本机回环；演练 API 无鉴权，不应对局域网暴露
     ports:
       - "127.0.0.1:8000:8000"
+    environment:
+      # 检查点固定写到命名卷挂载点，容器重启/重建后检查点仍在
+      CHECKPOINT_DIR: /data/checkpoints
+      # 启动时自动从最近一份保存成功的检查点恢复（设为 0 可关闭）
+      CHECKPOINT_AUTO_RESTORE: "true"
+    volumes:
+      - drill-checkpoint-data:/data/checkpoints
     healthcheck:
       test:
         - CMD
@@ -24,7 +31,7 @@ services:
   # 对 api 服务跑一遍三个关键场景并做断言。
   demo:
     profiles: ["demo"]
-    image: ipv6-renumber-drill:1.0.0
+    image: ipv6-renumber-drill:1.1.0
     depends_on:
       api:
         condition: service_healthy
@@ -33,3 +40,8 @@ services:
     # 镜像没有 ENTRYPOINT，用 command 直接覆盖镜像的 uvicorn CMD，
     # 避免旧 CMD 参数被追加给 demo.py。
     command: ["python", "examples/demo.py"]
+
+volumes:
+  # 演练检查点持久卷：保存的 drill-checkpoint.json 跨容器生命周期保留
+  drill-checkpoint-data:
+    name: ipv6-renumber-drill-checkpoints

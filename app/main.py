@@ -3,17 +3,29 @@
 启动：
     uvicorn app.main:app --reload
 然后打开 http://127.0.0.1:8000/docs 查看交互式 API 文档。
+
+检查点（保存/恢复）
+-------------------
+- 检查点目录由环境变量 ``CHECKPOINT_DIR`` 指定，默认 ``./data/checkpoints``；
+- 启动时若目录里存在检查点且 ``CHECKPOINT_AUTO_RESTORE`` 不为 ``0/false/no``，
+  会自动恢复最近一次保存成功的演练进度；恢复失败不影响服务启动，演练
+  从内存初始态照常运行（启动结果可在 ``GET /api/checkpoint`` 查看）。
 """
 
 from __future__ import annotations
 
+import logging
+import os
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
+from .checkpoint import CheckpointManager
 from .engine import DrillError, store
 from .schemas import (
+    CheckpointSaveRequest,
     ClockAdvanceRequest,
     FailRequest,
     QueueRequest,
@@ -22,9 +34,50 @@ from .schemas import (
     SourceQuery,
 )
 
+logger = logging.getLogger("ipv6_renumber_drill")
+
+_FALSE_TOKENS = {"0", "false", "no", "off"}
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in _FALSE_TOKENS
+
+
+CHECKPOINT_DIR = os.environ.get("CHECKPOINT_DIR", "data/checkpoints")
+checkpoints = CheckpointManager(CHECKPOINT_DIR)
+
+# 记录启动时自动恢复的结果，供 GET /api/checkpoint 与 /healthz 观测。
+startup_restore: dict[str, Any] = {"attempted": False, "restored": False, "error": None}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> Any:
+    # 启动：尝试从持久卷上的最近一份检查点自动恢复。
+    startup_restore["attempted"] = _env_flag("CHECKPOINT_AUTO_RESTORE", True)
+    if startup_restore["attempted"]:
+        try:
+            result = checkpoints.restore()
+            startup_restore["restored"] = True
+            startup_restore["snapshot_seq"] = result["snapshot_seq"]
+            logger.info(
+                "启动自动恢复检查点成功 snapshot_seq=%s",
+                result.get("snapshot_seq"),
+            )
+        except DrillError as exc:
+            # 文件不存在属于首次启动的正常情况；其余问题记日志，演练照常运行。
+            startup_restore["error"] = {"code": exc.code, "message": exc.message}
+            if exc.code != "checkpoint_not_found":
+                logger.warning("启动自动恢复检查点失败，演练以初始态运行：%s", exc.message)
+    yield
+
+
 app = FastAPI(
     title="IPv6 前缀换代 / 旧地址延续出网演练",
-    version="1.0.0",
+    version="1.1.0",
+    lifespan=lifespan,
     description=(
         "模拟园区接入路由器更换 IPv6 /64 前缀：\n\n"
         "- 预置局域网、原前缀、原上联与一条基线 RA；\n"
@@ -32,7 +85,9 @@ app = FastAPI(
         "- 新路由安装可 pause / resume / fail / retry / complete；\n"
         "- 推进虚拟时钟、排队/发送 RA；\n"
         "- 按源地址查询出站上联；\n"
-        "- 旧前缀沿原上联保留到已发 RA 承诺的最晚 valid_until，到期撤路。"
+        "- 旧前缀沿原上联保留到已发 RA 承诺的最晚 valid_until，到期撤路；\n"
+        "- 检查点保存/恢复：重启服务后从保存的同一进度继续（含时钟、工单、"
+        "路由、已发 RA 与待发队列）。"
     ),
 )
 
@@ -75,13 +130,22 @@ def root() -> dict[str, Any]:
             "query_by_source_post": "POST /api/routes/query",
             "routes": "GET /api/routes",
             "events": "GET /api/events",
+            "checkpoint_save": "POST /api/checkpoint",
+            "checkpoint_restore": "POST /api/checkpoint/restore",
+            "checkpoint_status": "GET /api/checkpoint",
+            "checkpoint_delete": "DELETE /api/checkpoint",
         },
     }
 
 
 @app.get("/healthz", tags=["meta"])
 def healthz() -> dict[str, Any]:
-    return {"status": "ok", "virtual_now_seconds": store.now}
+    return {
+        "status": "ok",
+        "virtual_now_seconds": store.now,
+        "startup_restore": startup_restore,
+        "checkpoint": checkpoints.latest(),
+    }
 
 
 @app.post("/api/demo/reset", tags=["drill"])
@@ -242,6 +306,47 @@ def list_advertisements(
 def list_events(after_seq: int = Query(default=0, ge=0)) -> dict[str, Any]:
     items = [e for e in store.events if e["seq"] > after_seq]
     return {"count": len(items), "events": items}
+
+
+# ---------------------------------------------------------------------- #
+# 检查点：保存 / 恢复 / 状态 / 删除
+# ---------------------------------------------------------------------- #
+@app.post("/api/checkpoint", tags=["checkpoint"])
+def save_checkpoint(req: CheckpointSaveRequest | None = None) -> dict[str, Any]:
+    """保存当前演练进度（虚拟时钟、工单、路由、已发 RA、待发队列）。
+
+    快照在状态锁内取得，磁盘写入在锁外完成，保存期间时钟推进和 RA
+    发送不受阻塞；只保留最近一份保存成功的检查点。
+    """
+    note = req.note if req is not None else None
+    result = checkpoints.save(note=note)
+    result["startup_restore"] = startup_restore
+    return result
+
+
+@app.post("/api/checkpoint/restore", tags=["checkpoint"])
+def restore_checkpoint() -> dict[str, Any]:
+    """从最近一次保存成功的检查点恢复，当前内存演练整体回到保存点。
+
+    检查点缺失/损坏/校验失败时返回 4xx/5xx 错误且当前演练照常运行。
+    """
+    return checkpoints.restore()
+
+
+@app.get("/api/checkpoint", tags=["checkpoint"])
+def checkpoint_status() -> dict[str, Any]:
+    """查看最近保存成功的检查点元数据与启动自动恢复情况。"""
+    return {
+        "checkpoint_dir": checkpoints.directory,
+        "latest": checkpoints.latest(),
+        "startup_restore": startup_restore,
+    }
+
+
+@app.delete("/api/checkpoint", tags=["checkpoint"])
+def delete_checkpoint() -> dict[str, Any]:
+    """删除磁盘上的检查点文件（不影响当前内存中的演练）。"""
+    return checkpoints.delete()
 
 
 # 便于 `python -m app.main` 直接起服务

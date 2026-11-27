@@ -77,3 +77,12 @@ class SourceQuery(BaseModel):
     source: str = Field(
         ..., description="要查询出站上联的 IPv6 源地址", examples=["2001:db8:10:1::23"]
     )
+
+
+class CheckpointSaveRequest(BaseModel):
+    note: str | None = Field(
+        default=None,
+        max_length=500,
+        description="本次检查点的备注（会随检查点元数据一并落盘）",
+        examples=["值班员暂停新路由安装后的进度存档"],
+    )

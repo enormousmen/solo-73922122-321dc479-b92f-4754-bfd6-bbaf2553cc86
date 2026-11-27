@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import threading
 from datetime import UTC, datetime, timedelta
@@ -152,6 +153,9 @@ class DrillStore:
             self._ad_seq = 0
             self._q_seq = 0
             self._order_seq = 0
+            # 每次导出检查点快照都会单调 +1，用于并发保存时的新旧比较
+            # （较早取的快照不能覆盖较晚已保存成功的一份）。
+            self._snapshot_seq = 0
 
             self._seed_baseline_advertisement()
             self._event(
@@ -894,6 +898,154 @@ class DrillStore:
                     "到期撤路后旧源地址无上联，新源地址不受影响",
                 ],
             }
+
+    # ------------------------------------------------------------------ #
+    # 检查点导出 / 恢复（内存内序列化，不做任何文件 I/O）
+    # ------------------------------------------------------------------ #
+    def export_checkpoint(self) -> dict[str, Any]:
+        """在状态锁内取一份深拷贝快照并赋予单调的快照序号。
+
+        只做内存拷贝与序号分配，快速释放状态锁；随后的磁盘写入由
+        ``CheckpointManager`` 在锁外完成，因此保存期间时钟推进、发 RA
+        等操作不会被文件读写阻塞。
+        """
+        with self.lock:
+            self.process_due()
+            self._snapshot_seq += 1
+            snapshot_seq = self._snapshot_seq
+            return {
+                "schema_version": 1,
+                "snapshot_seq": snapshot_seq,
+                "state": {
+                    "now": self.now,
+                    "lan": copy.deepcopy(self.lan),
+                    "uplinks": copy.deepcopy(self.uplinks),
+                    "generation": self.generation,
+                    "preferred_prefix": self.preferred_prefix,
+                    "cutover_at": self.cutover_at,
+                    "prefixes": copy.deepcopy(self.prefixes),
+                    "order": copy.deepcopy(self.order),
+                    "orders": copy.deepcopy(self.orders),
+                    "queue": copy.deepcopy(self.queue),
+                    "advertisements": copy.deepcopy(self.advertisements),
+                    "events": copy.deepcopy(self.events),
+                    "ad_seq": self._ad_seq,
+                    "q_seq": self._q_seq,
+                    "order_seq": self._order_seq,
+                    "snapshot_seq": self._snapshot_seq,
+                },
+            }
+
+    def load_checkpoint(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """用检查点快照整体替换当前演练状态（在状态锁内完成）。
+
+        恢复后：
+        - 虚拟时钟、工单安装进度、路由状态、已发 RA / 待发队列全部回到
+          保存时的同一状态，可从该进度继续；
+        - 旧路保留截止时刻仍由恢复回来的 *已发 RA* 承诺重新计算；
+        - 待发队列里的 RA 仍在实际发送时才选首选前缀；
+        - 自增序号（ra/q/order/snapshot）一并恢复，后续 ID 不会与
+          已恢复记录冲突。
+        """
+        state = validate_checkpoint_state(payload)
+        with self.lock:
+            self.now = state["now"]
+            self.lan = copy.deepcopy(state["lan"])
+            self.uplinks = copy.deepcopy(state["uplinks"])
+            self.generation = state["generation"]
+            self.preferred_prefix = state["preferred_prefix"]
+            self.cutover_at = state["cutover_at"]
+            self.prefixes = copy.deepcopy(state["prefixes"])
+            self.order = copy.deepcopy(state["order"])
+            self.orders = copy.deepcopy(state["orders"])
+            self.queue = copy.deepcopy(state["queue"])
+            self.advertisements = copy.deepcopy(state["advertisements"])
+            self.events = copy.deepcopy(state["events"])
+            self._ad_seq = state["ad_seq"]
+            self._q_seq = state["q_seq"]
+            self._order_seq = state["order_seq"]
+            # 恢复后序号只能向前，避免与已保存过的快照序号倒挂。
+            self._snapshot_seq = max(self._snapshot_seq, state["snapshot_seq"])
+
+            # 幂等兜底：若恢复点恰好落在截止时刻，补做一次到期处理。
+            self.process_due()
+            self._event(
+                "checkpoint_restored",
+                f"已从检查点恢复演练状态：虚拟时钟 t={self.now}s，"
+                f"快照序号 {state['snapshot_seq']}，"
+                f"已发 RA {len(self.advertisements)} 条、待发 {len(self.queue)} 条。",
+                snapshot_seq=state["snapshot_seq"],
+                restored_now=self.now,
+            )
+            return self.snapshot()
+
+
+def _require_type(mapping: dict[str, Any], key: str, expected: type | tuple[type, ...]) -> Any:
+    if key not in mapping:
+        raise DrillError(
+            500,
+            "checkpoint_corrupt",
+            f"检查点状态缺少必需字段 {key!r}",
+            {"field": key},
+        )
+    value = mapping[key]
+    # bool 是 int 的子类，需要显式排除。
+    if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
+        raise DrillError(
+            500,
+            "checkpoint_corrupt",
+            f"检查点字段 {key!r} 类型不正确，期望 {expected}",
+            {"field": key, "actual_type": type(value).__name__},
+        )
+    return value
+
+
+def validate_checkpoint_state(payload: Any) -> dict[str, Any]:
+    """校验检查点文档结构，返回其中的 state 字典；不合法抛 DrillError(500)。"""
+    if not isinstance(payload, dict):
+        raise DrillError(500, "checkpoint_corrupt", "检查点不是 JSON 对象")
+    version = payload.get("schema_version")
+    if version != 1:
+        raise DrillError(
+            500,
+            "checkpoint_unsupported_version",
+            f"不支持的检查点版本: {version!r}（本服务支持 schema_version=1）",
+            {"schema_version": version},
+        )
+    state = payload.get("state")
+    if not isinstance(state, dict):
+        raise DrillError(500, "checkpoint_corrupt", "检查点缺少 state 对象")
+
+    _require_type(state, "now", int)
+    _require_type(state, "lan", dict)
+    _require_type(state, "uplinks", dict)
+    _require_type(state, "generation", int)
+    _require_type(state, "preferred_prefix", str)
+    if not isinstance(state.get("cutover_at"), (int, type(None))) or isinstance(
+        state.get("cutover_at"), bool
+    ):
+        raise DrillError(500, "checkpoint_corrupt", "检查点字段 cutover_at 必须是整数或 null")
+    _require_type(state, "prefixes", dict)
+    if not isinstance(state.get("order"), (dict, type(None))):
+        raise DrillError(500, "checkpoint_corrupt", "检查点字段 order 必须是对象或 null")
+    _require_type(state, "orders", list)
+    _require_type(state, "queue", list)
+    _require_type(state, "advertisements", list)
+    _require_type(state, "events", list)
+    for key in ("ad_seq", "q_seq", "order_seq", "snapshot_seq"):
+        _require_type(state, key, int)
+
+    if state["now"] < 0 or min(state["ad_seq"], state["q_seq"], state["order_seq"]) < 0:
+        raise DrillError(500, "checkpoint_corrupt", "检查点含负的时钟或自增序号")
+    if state["snapshot_seq"] < 1:
+        raise DrillError(500, "checkpoint_corrupt", "检查点 snapshot_seq 必须 >= 1")
+    if state["lan"].get("original_prefix") not in state["prefixes"]:
+        raise DrillError(
+            500,
+            "checkpoint_corrupt",
+            "检查点中局域网原前缀在路由表里找不到对应记录",
+        )
+    return state
 
 
 # 全局单例：uvicorn 单 worker + 线程锁即可满足本地演练。

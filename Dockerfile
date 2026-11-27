@@ -14,6 +14,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY examples ./examples
 
+# 检查点目录：由 compose 命名卷挂载；进程对该目录可读写
+RUN mkdir -p /data/checkpoints
+ENV CHECKPOINT_DIR=/data/checkpoints \
+    CHECKPOINT_AUTO_RESTORE=true
+
 EXPOSE 8000
 
 # 容器健康检查：标准库即可，不依赖 curl

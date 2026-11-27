@@ -11,7 +11,10 @@
 - 路由就绪前照常通告原前缀；安装失败则一切沿用原配置；
 - 换代后只**推荐**新前缀，旧前缀 `preferred-lifetime=0`（不推荐）并按剩余有效期截断附带；
 - 旧地址继续走原上联，直到**所有已发送 RA 为旧前缀承诺的最晚 `valid_until`** 才撤路；
-- 换代前排队、换代后才实际发出的 RA，以**发送时刻**的首选前缀为准。
+- 换代前排队、换代后才实际发出的 RA，以**发送时刻**的首选前缀为准；
+- **检查点保存/恢复**：随时把虚拟时钟、工单进度、路由、已发 RA、待发队列
+  原子落盘；重启服务（或重建容器并挂同一持久卷）后自动从最近一份保存
+  成功的检查点继续，保存期间时钟推进与 RA 发送不受阻塞。
 
 > 这是控制面策略/时序的**状态演练**，不发送真实 ICMPv6 报文、不操作真实路由表或网卡。
 
@@ -57,7 +60,7 @@ uvicorn app.main:app --port 8000
 
 ```bash
 pip install pytest httpx        # 测试依赖
-pytest                          # 23 passed
+pytest                          # 40 passed
 ```
 
 ---
@@ -76,7 +79,9 @@ pytest                          # 23 passed
 | 新上联（示例） | `uplink-beta`（提交时自动登记） |
 
 虚拟时钟从 `2026-01-01T00:00:00Z` 起以整数秒计，状态里同时给出易读的
-`*_iso` 时间。所有数据在内存中，`POST /api/demo/reset` 随时恢复初始态。
+`*_iso` 时间。运行态数据保存在内存中，`POST /api/demo/reset` 随时恢复
+初始态；需要跨重启保留进度时用 `POST /api/checkpoint` 落盘（见第 6 节），
+检查点默认写在 `./data/checkpoints`（容器内为命名卷 `/data/checkpoints`）。
 
 ---
 
@@ -152,6 +157,10 @@ pytest                          # 23 passed
 | `GET  /api/routes/query?source=...` | **按源地址查询出站上联** |
 | `POST /api/routes/query` | 同上，JSON body `{"source": "..."}` |
 | `GET  /api/events` | 事件流（`?after_seq=N`） |
+| `POST /api/checkpoint` | **保存检查点**（可带 `{"note":"..."}`），只保留最近一份保存成功的 |
+| `POST /api/checkpoint/restore` | **从最近一份检查点恢复**当前演练 |
+| `GET  /api/checkpoint` | 检查点元数据 + 启动自动恢复情况 |
+| `DELETE /api/checkpoint` | 删除磁盘检查点（不影响当前内存演练） |
 
 错误统一形如 `{"error":{"code":"...","message":"...","details":{...}}}`，
 并带合适的 HTTP 状态码（400 地址非法 / 404 工单不存在 / 409 状态冲突 /
@@ -224,63 +233,160 @@ t=86400 advance：route_withdrawn
 
 ---
 
-## 6. 交付前检查与实测结果
+## 6. 检查点：保存、重启恢复与持久卷
 
-以下均在本工作区真实执行（Python 3.11.2，虚拟环境 `.venv`）：
+值班员暂停新路由安装后，需要在**服务重启 / 容器重建**后仍能从原进度继续。
+检查点把演练的同一状态整体落盘，重启后自动恢复。
 
-| 检查 | 命令 | 结果 |
-|---|---|---|
-| 单元/API 测试 | `pytest` | **23 passed**（含 5 组前缀校验参数化 + 1 个跨自动换代/到期大跳回归） |
-| 端到端演示断言 | `python examples/demo.py`（对真实 uvicorn） | **27 项断言全部 PASS，退出码 0** |
-| curl 示例脚本 | `bash examples/api_examples.sh` | 退出码 0，仅出现预期的一次 409 `install_paused`，无 traceback |
-| 静态检查/格式 | `ruff check app tests examples` / `ruff format --check` | **All checks passed**（ruff 0.17.6） |
-| 字节码编译 | `python -m compileall app` | 通过 |
-| OpenAPI | `GET /docs`、`/openapi.json` | 200，21 个路径 |
-| 依赖可解析 | `pip install --dry-run -r requirements.txt` | 退出码 0 |
-| 容器工作目录模拟 | 把 `app/` 复制到独立目录后用 TestClient 调 `/healthz`、reset、query | 全部符合预期 |
+### 6.1 保存的内容与恢复后的语义
 
-测试覆盖点：预置基线承诺、`/64`/IPv6/主机位规范化/寿命校验、单活动工单、
-失败沿用原配置、失败后重提、暂停拒绝 complete、暂停时钟不计安装量、
-状态非法迁移 409、换代 RA 新前缀全额+旧前缀截断且不延长 deadline、
-跨换代排队 flush、批量 flush 顺序、保留→到期撤路→新址不受影响、
-时钟不可回退、reset。
+每次保存都从同一状态导出（`app/engine.py: export_checkpoint`）：
 
-### Docker 验证的诚实说明
+| 状态 | 恢复后的保证 |
+|---|---|
+| 虚拟时钟 `now` | 回到保存时刻，时钟单调性不变 |
+| 工单与安装进度 | `status`、`install_elapsed_seconds`、暂停标记原样恢复，可继续 resume/complete |
+| 路由表 `prefixes` | active/retained/withdrawn/installing/paused 等状态完整恢复 |
+| 已发 RA `advertisements` | 全部恢复；**旧路保留期限仍按这些已发 RA 承诺的最晚 `valid_until` 重新计算** |
+| 待发队列 `queue` | 排队时刻/备注原样恢复；**仍在实际发送（flush）时才选当时的首选前缀** |
+| 自增序号 | ra/q/order/snapshot 序号一并恢复，后续 ID 不与历史记录冲突 |
 
-`docker-compose.yml` 与 `Dockerfile` 已提供，YAML 已用 PyYAML 解析通过，
-Compose 中 `api`（带 healthcheck）和 `demo`（`profiles: ["demo"]`，
-等待 api 健康后运行 `examples/demo.py`）两个服务定义正确。
-**但当前交付环境没有 docker/podman/nerdctl 守护进程，因此没有在此实际执行
-`docker compose build/up`。** 镜像内的启动命令
-`uvicorn app.main:app --host 0.0.0.0 --port 8000` 已用同一套锁定依赖在本机
-真实起服务并跑通全部演示；基础镜像 `python:3.12-slim` 与所锁版本均提供
-linux x86_64 的 wheel。首次在有 Docker 的机器上建议按上面的命令实际 build 一次。
+### 6.2 并发与故障语义（对应实现保证）
+
+1. **I/O 不阻塞演练**：快照在演练状态锁内深拷贝并取一个单调 `snapshot_seq`
+   后立刻放锁；JSON 序列化、临时文件、`fsync`、rename 都在锁外完成，
+   保存期间时钟推进和 RA 发送照常进行（有专门测试断言保存卡在
+   `os.replace` 时状态锁仍可获取、时钟与 RA 立即成功）。
+2. **原子落盘，只留最近一份**：固定文件名 `drill-checkpoint.json`，
+   写同目录临时文件再 `os.replace`；任何时刻磁盘上要么是旧文件、要么是新文件。
+3. **并发保存旧快照不能盖新快照**：临时文件可并发写，但提交闸门按
+   `snapshot_seq` 从小到大顺序 `replace`；即使磁盘写入乱序完成，最终
+   落盘的一定是序号最大（状态最新）的快照，过期快照返回
+   `saved=false / superseded=true`。
+4. **保存失败仍可用上次成功检查点**：失败只发生在临时文件阶段，正式文件
+   不动；较早序号写失败时闸门会跳过它，不饿死后续保存。
+5. **恢复失败当前演练照常运行**：文件缺失返回 404；JSON 损坏、SHA256
+   校验和不符、结构非法返回 5xx，且都在替换内存状态 *之前* 拦截。
+6. **重启自动恢复**：服务启动（FastAPI lifespan）时若检查点目录有文件则
+   自动恢复；可用环境变量 `CHECKPOINT_AUTO_RESTORE=0` 关闭。恢复结果可在
+   `GET /healthz` 的 `startup_restore` 字段查看。
+
+检查点文档带 `schema_version`、`meta`（保存时间、序号、备注、SHA256），
+校验和用确定性 JSON（排序键、紧凑分隔符）对除 `meta.sha256` 外的内容计算。
+
+### 6.3 Docker Compose 持久卷
+
+`docker-compose.yml` 把命名卷 `ipv6-renumber-drill-checkpoints` 挂到
+容器内 `/data/checkpoints`（`Dockerfile` 用 `ENV CHECKPOINT_DIR` 指向它），
+因此 `docker compose restart`、`up --force-recreate` 甚至删除容器后重建，
+检查点都随卷保留：
+
+```bash
+docker compose up --build -d
+# ……演练到一半，暂停安装后保存
+curl -s -XPOST localhost:8000/api/checkpoint -H 'Content-Type: application/json' \
+  -d '{"note":"值班员暂停存档"}'
+docker compose restart api          # 或 down 后重新 up（卷不删就还在）
+curl -s localhost:8000/healthz       # startup_restore.restored = true
+```
+
+> 注意 `docker compose down -v` 会连命名卷一起删除，检查点随之消失。
+
+### 6.4 重启恢复的 API 请求演示
+
+- **Docker 模式（默认）**：
+
+  ```bash
+  ./examples/checkpoint_demo.sh
+  ```
+
+  脚本构造“暂停安装 + 已发 RA + 待发队列”的中途进度并保存，执行
+  `docker compose restart api`，再断言新进程从保存点恢复并继续到换代、
+  截止撤路，共 30 项断言。
+
+- **本地进程模式（无 Docker）**：用全新进程挂同一检查点目录，模拟
+  “容器重建 + 同一持久卷”：
+
+  ```bash
+  CHECKPOINT_DIR=./data/checkpoints RESTART_MODE=local \
+    BASE_URL=http://127.0.0.1:8000 ./examples/checkpoint_demo.sh
+  ```
+
+  重启辅助脚本 `examples/local_restart.sh` 会在新端口起一个全新 uvicorn
+  进程并通过 `NEW_BASE_URL` 切换后续请求地址。
 
 ---
 
-## 7. 目录结构
+## 7. 交付前检查与实测结果
+
+以下均在本工作区真实执行（Python 3.11.2，依赖安装在用户 site-packages）：
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| 单元/API 测试 | `pytest` | **40 passed**（原 23 个 + 检查点 17 个，含并发 CAS、乱序提交、故障不毁旧档、I/O 不持锁、启动恢复） |
+| 端到端演示断言 | `python examples/demo.py`（对真实 uvicorn） | **27 项断言全部 PASS，退出码 0** |
+| 检查点重启恢复演示 | `RESTART_MODE=local ./examples/checkpoint_demo.sh`（真实全新进程 + 同一持久目录） | **30 项断言全部 PASS，退出码 0** |
+| curl 示例脚本 | `bash examples/api_examples.sh` | 退出码 0，仅出现预期的一次 409 `install_paused`，无 traceback |
+| 静态检查/格式 | `ruff check app tests examples` / `ruff format --check` | **All checks passed** |
+| 字节码编译 | `python -m compileall app` | 通过 |
+| OpenAPI | `GET /docs`、`/openapi.json` | 200，23 个路径（新增 4 个检查点路径） |
+| 依赖可解析 | `pip install --dry-run -r requirements.txt` | 退出码 0 |
+| Compose 配置 | PyYAML 解析 `docker-compose.yml` | 通过；命名卷 `ipv6-renumber-drill-checkpoints` 挂到 `/data/checkpoints` |
+
+检查点测试覆盖点：保存/恢复完整往返（时钟、暂停工单安装进度、路由、
+已发 RA、待发队列、自增 ID 不冲突）、恢复后继续安装到自动换代且旧路
+deadline 仍由已发 RA 承诺决定、待发 RA flush 时才选前缀、8 线程并发
+保存最终只留序号最大的一份、乱序 I/O 不回退、较早序号写失败不饿死闸门、
+保存失败旧检查点不动、无文件 404 / JSON 损坏 / SHA256 篡改 / 结构缺字段
+均被拦截且内存演练不变、保存 I/O 期间状态锁空闲、启动自动恢复/无文件/
+损坏不崩/环境变量关闭、删除与 reset 不影响持久档、24 并发保存叠加
+4 线程持续推进时钟发 RA 的压力场景零异常。
+
+### Docker 验证的诚实说明
+
+`docker-compose.yml` 与 `Dockerfile` 已更新（镜像标签 1.1.0、新增
+`CHECKPOINT_DIR/CHECKPOINT_AUTO_RESTORE` 环境变量与命名卷），YAML 已用
+PyYAML 解析通过，Compose 中 `api`（带 healthcheck）和 `demo`
+（`profiles: ["demo"]`）两个服务定义正确。**但当前交付环境没有
+docker/podman/nerdctl 守护进程，因此没有在此实际执行
+`docker compose build/up`。** 检查点的“重启后从持久卷恢复”已用等价方式
+实测：在同一持久检查点目录上启动一个**全新的 uvicorn 进程**，确认其
+lifespan 自动恢复到保存点（`/healthz` 中 `startup_restore.restored=true`），
+随后从该进度继续安装、flush、撤路全部符合预期（即
+`examples/checkpoint_demo.sh` 的 30 项断言）。首次在有 Docker 的机器上
+建议执行 `docker compose up --build` 与 `./examples/checkpoint_demo.sh`
+做一次容器终验。
+
+---
+
+## 8. 目录结构
 
 ```
 .
 ├── app/
-│   ├── engine.py        # 虚拟时钟、状态机、RA 构造、承诺期限与撤路（纯逻辑+锁）
+│   ├── engine.py        # 虚拟时钟、状态机、RA 构造、承诺期限、检查点导出/恢复
+│   ├── checkpoint.py    # 检查点原子落盘、SHA256、顺序提交闸门、启动水位校准
 │   ├── schemas.py       # 请求模型（OpenAPI 文档/校验）
-│   └── main.py          # FastAPI 路由与错误处理
-├── tests/test_drill.py  # 23 个 API 测试
+│   └── main.py          # FastAPI 路由、lifespan 启动自动恢复、错误处理
+├── tests/
+│   ├── test_drill.py        # 23 个原有 API 测试
+│   └── test_checkpoint.py   # 17 个检查点测试（含并发/故障/重启）
 ├── examples/
-│   ├── demo.py          # 零三方依赖的三场景断言演示（可作 compose demo 入口）
-│   ├── api_examples.sh  # 可复制执行的 curl 全流程
+│   ├── demo.py              # 零三方依赖的三场景断言演示（compose demo 入口）
+│   ├── checkpoint_demo.sh   # 保存 -> 重启 -> 恢复 -> 继续 的 30 项断言演示
+│   ├── local_restart.sh     # 本地模式重启辅助（全新进程挂同一持久目录）
+│   ├── api_examples.sh      # 可复制执行的 curl 全流程
 │   └── sample-output.txt
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml       # 含命名卷 drill-checkpoint-data
 ├── requirements.txt
-├── pyproject.toml       # ruff 配置
+├── pyproject.toml           # ruff 配置
 └── pytest.ini
 ```
 
 ---
 
-## 8. 做成了什么 / 测到了什么 / 待完成
+## 9. 做成了什么 / 测到了什么 / 待完成
 
 ### 已做成
 
@@ -290,33 +396,48 @@ linux x86_64 的 wheel。首次在有 Docker 的机器上建议按上面的命�
 - 三条核心时序语义全部按要求实现并有自动化断言：
   失败沿用原配置、跨换代发送采用当时首选前缀、旧路由按“已发 RA 最晚承诺”
   保留并到期撤回。
-- 可启动的 Docker Compose（含 healthcheck 与一键 demo profile）、
-  Swagger 文档、curl 脚本、样例输出、23 个 pytest 与 27 项在线断言。
+- **检查点保存/恢复（本次新增）**：
+  - `POST/GET/DELETE /api/checkpoint` 与 `POST /api/checkpoint/restore`，
+    保存虚拟时钟、工单进度、路由、已发 RA、待发队列的同一状态；
+  - 快照锁内取、磁盘 I/O 锁外做，保存期间时钟与 RA 不阻塞；
+  - 临时文件 + `os.replace` 原子落盘，只留最近一份保存成功的检查点；
+  - 单调 `snapshot_seq` + 顺序提交闸门，并发保存时较早快照盖不掉较晚一份；
+  - 保存失败旧档不动、恢复失败当前演练照常；启动 lifespan 自动恢复；
+  - Docker Compose 命名卷持久化，附重启恢复的 API 演示脚本（30 项断言）。
+- 可启动的 Docker Compose（含 healthcheck、持久卷与一键 demo profile）、
+  Swagger 文档、curl 脚本、样例输出、40 个 pytest 与两套在线断言演示。
 
 ### 已测到
 
 - 上述全部状态机合法/非法迁移、4xx 校验、承诺 deadline 的取最大值与
   “截断通告不延长 deadline”、到期时刻边界（`now == deadline` 即撤）、
-  时钟单调性、reset，以及“一次大跳同时触发自动换代与旧路由到期”的复合边界
-（该边界在交付前自查中发现并修复了 `withdrawn_prefixes` 汇总为空的问题，
-已加回归测试）；并对真实运行的 uvicorn 做了 HTTP 级端到端验证。
+  时钟单调性、reset，以及“一次大跳同时触发自动换代与旧路由到期”的复合边界。
+- 检查点的保存/恢复往返、恢复后续装到换代、待发 RA 发送时选前缀、
+  并发顺序提交与乱序 I/O 不回退、写失败跳过与旧档保留、损坏/篡改/缺字段
+  拦截、I/O 不持状态锁、全新进程从持久目录自动恢复，以及 24 并发保存叠加
+  持续时钟/RA 活动的压力测试；并对真实运行的 uvicorn 做了 HTTP 级
+  端到端验证（含一次真实的“新进程 + 同一持久目录”重启恢复）。
 
 ### 已知限制 / 待完成（按优先级）
 
-1. **Docker 未在本环境实跑 build**：交付环境无容器运行时，需在有 Docker 的
-   机器上做一次 `docker compose up --build` 终验。
+1. **Docker 未在本环境实跑 build**：交付环境无容器运行时，Compose/YAML 与
+   Dockerfile 已校验，重启恢复用全新进程挂同一持久目录等价实测；需在有
+   Docker 的机器上做一次 `docker compose up --build` 终验。
 2. **单 LAN / 单次换代模型**：当前聚焦“一个局域网、一次前缀换代”；
    多次连续换代、多 `/64`、多 LAN、ECMP/主备多上联尚未建模
    （引擎里 prefixes 已是字典，扩展多代有基础，但 deadline/首选切换仍按单旧前缀）。
 3. **纯模拟，不碰真实网络**：不发真实 ICMPv6 RA、不操作 netlink/路由表、
    不抓包；若要上真机，需要接 `rtnetlink` 安装/撤回 /64 路由并用
    `scapy`/`ndppd` 之类发 RA。
-4. **无持久化/无鉴权/单 worker**：状态在内存，重启即失（可随时 reset）；
-   如需留档可加 JSON/SQLite 快照与启动恢复；多 worker 需换共享存储。
-5. **RA 细节可继续补**：目前建模了 PIO 的 valid/preferred lifetime 与
+4. **检查点为单文件、单 worker 模型**：目前一份 JSON 检查点 + 进程内
+   闸门保证单实例正确性；多 worker/多实例需要共享存储与分布式锁（如
+   fcntl/数据库乐观锁），检查点轮转与多份历史留存也尚未实现。
+5. **无鉴权**：演练 API（含保存/恢复/reset）没有认证，Compose 仅绑定
+   127.0.0.1；如需跨主机使用要加鉴权与网络策略。
+6. **RA 细节可继续补**：目前建模了 PIO 的 valid/preferred lifetime 与
    RA header 的 hop limit/router lifetime；RDNSS、MTU、A/L flag、
    Home Agent 等选项未实现。
-6. **没有后台周期 RA**：RA 全部由 `/ra/send`、`/ra/queue`+`/flush` 显式驱动；
+7. **没有后台周期 RA**：RA 全部由 `/ra/send`、`/ra/queue`+`/flush` 显式驱动；
    可加“虚拟 tick 自动周期通告 + 到期自动 flush”的调度器。
-7. **未做并发压测**：服务用一把 `RLock` 保护状态，足以支撑本地演练和串行
-   demo，未评估高并发下的锁竞争。
+8. **未做高并发压测调优**：状态用一把 `RLock`、检查点提交用一把短锁，
+   功能正确性有并发测试覆盖，但未评估极端并发下的吞吐与锁竞争。
